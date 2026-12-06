@@ -7,13 +7,45 @@ import logging
 import os
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 from repo_sync.stack.constants import SYNC_BRANCH_PREFIX
 from repo_sync.errors import VerboseCalledProcessError
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_MAX_ATTEMPTS = 4
+_INITIAL_RETRY_DELAY_SECONDS = 1.0
+
+_TRANSIENT_ERROR_PATTERNS = (
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 429",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "server error",
+    "unexpected end of json input",
+    "unexpected eof",
+    "connection reset by peer",
+    "tls handshake timeout",
+    "i/o timeout",
+    "context deadline exceeded",
+    "connection refused",
+    "temporary failure in name resolution",
+    "secondary rate limit",
+)
+
+
+def _is_transient_gh_error(stderr: str, stdout: str) -> bool:
+    """Return True if gh CLI output indicates a transient API or network error."""
+    combined = f"{stderr}\n{stdout}".lower()
+    return any(pattern in combined for pattern in _TRANSIENT_ERROR_PATTERNS)
 
 
 @dataclass
@@ -39,33 +71,66 @@ class GhOps:
         self.repo = repo
         self.token = token
 
-    def _run(self, args: list[str], check: bool = True) -> str:
-        """Run a gh command and return stdout."""
+    def _run(
+        self,
+        args: list[str],
+        check: bool = True,
+        retry: bool = False,
+        input_text: str | None = None,
+    ) -> str:
+        """Run a gh command and return stdout.
+
+        When ``retry=True``, transient GitHub API and network errors (such as
+        HTTP 5xx responses or truncated JSON) are retried with exponential
+        backoff before failing closed.
+        """
         env_additions: dict[str, str] = {}
         if self.token:
             env_additions["GH_TOKEN"] = self.token
         env = {**os.environ, **env_additions}
-        result = subprocess.run(
-            ["gh", *args],
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-        if result.returncode != 0:
-            if check:
-                raise VerboseCalledProcessError(
-                    result.returncode,
-                    ["gh", *args],
-                    result.stdout,
-                    result.stderr,
-                )
-            # Log failures that are silently ignored so they show up in CI.
-            logger.warning(
-                "gh %s failed (rc=%d): %s",
-                " ".join(args),
-                result.returncode,
-                result.stderr.strip(),
+        max_attempts = _DEFAULT_MAX_ATTEMPTS if retry else 1
+        result: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(1, max_attempts + 1):
+            result = subprocess.run(
+                ["gh", *args],
+                capture_output=True,
+                text=True,
+                env=env,
+                input=input_text,
             )
+            if result.returncode == 0:
+                return result.stdout.strip()
+            if attempt < max_attempts and _is_transient_gh_error(
+                result.stderr, result.stdout
+            ):
+                delay = _INITIAL_RETRY_DELAY_SECONDS * (2 ** (attempt - 1))
+                logger.warning(
+                    "Transient gh error on attempt %d/%d for `gh %s`, retrying in %.1fs: %s",
+                    attempt,
+                    max_attempts,
+                    " ".join(args),
+                    delay,
+                    result.stderr.strip() or result.stdout.strip(),
+                )
+                time.sleep(delay)
+                continue
+            break
+
+        assert result is not None
+        if check:
+            raise VerboseCalledProcessError(
+                result.returncode,
+                ["gh", *args],
+                result.stdout,
+                result.stderr,
+            )
+        # Log failures that are silently ignored so they show up in CI.
+        logger.warning(
+            "gh %s failed (rc=%d): %s",
+            " ".join(args),
+            result.returncode,
+            result.stderr.strip(),
+        )
         return result.stdout.strip()
 
     def pr_exists(
@@ -93,7 +158,7 @@ class GhOps:
             "--limit",
             "100",
         ]
-        output = self._run(args)
+        output = self._run(args, retry=True)
         prs = json.loads(output)
         if not prs:
             return None
@@ -298,6 +363,7 @@ class GhOps:
                 "--jq",
                 '[.[] | select(.merged_at != null)] | .[0]',
             ],
+            retry=True,
         )
         if not output or output == "null":
             return None
@@ -326,6 +392,7 @@ class GhOps:
                 "mergedBy",
             ],
             check=False,
+            retry=True,
         )
         if not output:
             return None
@@ -354,7 +421,8 @@ class GhOps:
                     "-f", "state=open",
                     "-f", f"per_page={page_size}",
                     "-f", f"page={page}",
-                ]
+                ],
+                retry=True,
             )
             prs = json.loads(output)
             if not prs:
@@ -389,22 +457,121 @@ class GhOps:
             self._run(
                 ["api", f"repos/{self.repo}/branches/{encoded_branch}"],
                 check=True,
+                retry=True,
             )
             return True
         except subprocess.CalledProcessError:
             return False
 
-    def get_tag_sha(self, tag_name: str) -> str | None:
-        """Get the commit SHA that a tag points to, or None if the tag doesn't exist."""
+    def get_tag_ref(self, tag_name: str) -> tuple[str, str] | None:
+        """Get ``(object_type, object_sha)`` for a tag, or None if it doesn't exist.
+
+        ``object_type`` is ``"commit"`` for lightweight tags and ``"tag"`` for
+        annotated tags.
+        """
         try:
             output = self._run(
-                ["api", f"repos/{self.repo}/git/ref/tags/{tag_name}",
-                 "--jq", ".object.sha"],
+                ["api", f"repos/{self.repo}/git/ref/tags/{tag_name}"],
                 check=True,
+                retry=True,
             )
-            return output if output else None
+            if not output:
+                return None
+            data = json.loads(output)
+            obj = data.get("object") or {}
+            obj_type = obj.get("type")
+            obj_sha = obj.get("sha")
+            if obj_type and obj_sha:
+                return obj_type, obj_sha
+            return None
         except subprocess.CalledProcessError:
             return None
+
+    def get_tag_sha(self, tag_name: str) -> str | None:
+        """Get the object SHA that a tag points to, or None if the tag doesn't exist."""
+        ref = self.get_tag_ref(tag_name)
+        return ref[1] if ref else None
+
+    def get_tag_object(self, tag_sha: str) -> tuple[str, str] | None:
+        """Get ``(target_commit_sha, message)`` for an annotated tag object."""
+        try:
+            output = self._run(
+                ["api", f"repos/{self.repo}/git/tags/{tag_sha}"],
+                check=True,
+                retry=True,
+            )
+            if not output:
+                return None
+            data = json.loads(output)
+            target_sha = (data.get("object") or {}).get("sha")
+            message = data.get("message")
+            if target_sha and message is not None:
+                return target_sha, message
+            return None
+        except subprocess.CalledProcessError:
+            return None
+
+    def update_annotated_tag(
+        self, tag_name: str, target_commit_sha: str, message: str
+    ) -> None:
+        """Create an annotated tag object and force-update the tag ref to it."""
+        payload = json.dumps(
+            {
+                "tag": tag_name,
+                "message": message,
+                "object": target_commit_sha,
+                "type": "commit",
+                "tagger": {
+                    "name": "warp-repo-sync[bot]",
+                    "email": "270220925+warp-repo-sync[bot]@users.noreply.github.com",
+                    "date": datetime.now(timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                },
+            }
+        )
+        tag_sha = self._run(
+            [
+                "api",
+                "-X",
+                "POST",
+                f"repos/{self.repo}/git/tags",
+                "--input",
+                "-",
+                "--jq",
+                ".sha",
+            ],
+            retry=True,
+            input_text=payload,
+        )
+        try:
+            self._run(
+                [
+                    "api",
+                    "-X",
+                    "PATCH",
+                    f"repos/{self.repo}/git/refs/tags/{tag_name}",
+                    "-f",
+                    f"sha={tag_sha}",
+                    "-F",
+                    "force=true",
+                ],
+                retry=True,
+            )
+        except subprocess.CalledProcessError:
+            self._run(
+                [
+                    "api",
+                    "-X",
+                    "POST",
+                    f"repos/{self.repo}/git/refs",
+                    "-f",
+                    f"ref=refs/tags/{tag_name}",
+                    "-f",
+                    f"sha={tag_sha}",
+                ],
+                retry=True,
+            )
 
     def get_commit_message(self, sha: str) -> str | None:
         """Get a commit's message by SHA via the GitHub API."""
@@ -413,6 +580,7 @@ class GhOps:
                 ["api", f"repos/{self.repo}/git/commits/{sha}",
                  "--jq", ".message"],
                 check=True,
+                retry=True,
             )
             return output if output else None
         except subprocess.CalledProcessError:
@@ -425,6 +593,7 @@ class GhOps:
                 ["api", f"repos/{self.repo}/git/ref/heads/{branch}",
                  "--jq", ".object.sha // empty"],
                 check=False,
+                retry=True,
             )
             return output if output else None
         except subprocess.CalledProcessError:
@@ -444,6 +613,7 @@ class GhOps:
                 '[.[] | select(.state == "OPEN" or .state == "MERGED")] | .[0].state // empty',
             ],
             check=False,
+            retry=True,
         )
         return output if output else None
 
@@ -498,6 +668,7 @@ class GhOps:
                 ["api", f"repos/{self.repo}/commits/{sha}",
                  "--jq", ".author.login"],
                 check=True,
+                retry=True,
             )
             return output if output else None
         except subprocess.CalledProcessError:
@@ -509,6 +680,7 @@ class GhOps:
             ["pr", "view", str(pr_number), "--repo", self.repo,
              "--json", "headRefOid", "--jq", ".headRefOid"],
             check=False,
+            retry=True,
         )
         return output if output else None
 
@@ -518,6 +690,7 @@ class GhOps:
             ["api", f"repos/{self.repo}/commits/{sha}/check-runs",
              "--jq", '[.check_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out")] | length'],
             check=False,
+            retry=True,
         )
         try:
             return int(output)

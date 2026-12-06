@@ -147,11 +147,32 @@ class GitOps:
         self._run(args)
 
     def tag_target(self, tag_name: str) -> str | None:
-        """Get the commit SHA a tag points to, or None if the tag doesn't exist."""
+        """Get the object SHA a tag points to, or None if the tag doesn't exist."""
         result = self._run(["rev-parse", f"refs/tags/{tag_name}"], check=False)
         if result.success:
             return result.stdout
         return None
+
+    def tag_message(self, tag_name: str) -> str | None:
+        """Get the annotation message of an annotated tag, or None if lightweight/missing."""
+        obj_type = self._run(
+            ["cat-file", "-t", f"refs/tags/{tag_name}"], check=False
+        )
+        if not obj_type.success or obj_type.stdout != "tag":
+            return None
+        result = self._run(
+            ["tag", "-l", "--format=%(contents)", tag_name], check=False
+        )
+        if result.success:
+            return result.stdout
+        return None
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        """Return True if ``ancestor`` is an ancestor of ``descendant``."""
+        result = self._run(
+            ["merge-base", "--is-ancestor", ancestor, descendant], check=False
+        )
+        return result.success
 
     def fetch(self, remote: str, refspec: str = "") -> None:
         """Fetch from a remote."""

@@ -7,8 +7,12 @@ branch_exists_on_remote URL encoding.
 from __future__ import annotations
 
 import json
+import subprocess
 from unittest.mock import MagicMock, patch, call
 
+import pytest
+
+from repo_sync.errors import VerboseCalledProcessError
 from repo_sync.stack.gh_ops import GhOps, PullRequest
 
 
@@ -103,3 +107,154 @@ class TestListOpenSyncPrs:
 
         result = gh.list_open_sync_prs()
         assert result[0].body == ""
+
+
+class TestGhOpsRetry:
+    """Tests for transient GitHub API error retries in GhOps._run."""
+
+    @patch("repo_sync.stack.gh_ops.time.sleep")
+    @patch("repo_sync.stack.gh_ops.subprocess.run")
+    def test_retries_transient_502_then_succeeds(
+        self, mock_run: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        gh = GhOps(repo="org/repo")
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(
+                ["gh", "api"], 1, '{"message": "Server Error"}', "gh: Server Error (HTTP 502)"
+            ),
+            subprocess.CompletedProcess(
+                ["gh", "api"], 1, "", "unexpected end of JSON input"
+            ),
+            subprocess.CompletedProcess(["gh", "api"], 0, '{"ok": true}', ""),
+        ]
+
+        output = gh._run(["api", "repos/org/repo"], retry=True)
+
+        assert output == '{"ok": true}'
+        assert mock_run.call_count == 3
+        assert mock_sleep.call_args_list == [call(1.0), call(2.0)]
+
+    @patch("repo_sync.stack.gh_ops.time.sleep")
+    @patch("repo_sync.stack.gh_ops.subprocess.run")
+    def test_fails_closed_after_exhausting_retries(
+        self, mock_run: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        gh = GhOps(repo="org/repo")
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["gh", "api"], 1, '{"message": "Server Error"}', "gh: Server Error (HTTP 502)"
+        )
+
+        with pytest.raises(VerboseCalledProcessError):
+            gh._run(["api", "repos/org/repo"], retry=True)
+
+        assert mock_run.call_count == 4
+        assert mock_sleep.call_args_list == [call(1.0), call(2.0), call(4.0)]
+
+    @patch("repo_sync.stack.gh_ops.time.sleep")
+    @patch("repo_sync.stack.gh_ops.subprocess.run")
+    def test_does_not_retry_non_transient_error(
+        self, mock_run: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        gh = GhOps(repo="org/repo")
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["gh", "api"], 1, '{"message": "Not Found"}', "gh: Not Found (HTTP 404)"
+        )
+
+        with pytest.raises(VerboseCalledProcessError):
+            gh._run(["api", "repos/org/repo"], retry=True)
+
+        assert mock_run.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("repo_sync.stack.gh_ops.time.sleep")
+    @patch("repo_sync.stack.gh_ops.subprocess.run")
+    def test_does_not_retry_when_retry_disabled(
+        self, mock_run: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        gh = GhOps(repo="org/repo")
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["gh", "api"], 1, '{"message": "Server Error"}', "gh: Server Error (HTTP 502)"
+        )
+
+        with pytest.raises(VerboseCalledProcessError):
+            gh._run(["pr", "create"])
+
+        assert mock_run.call_count == 1
+        mock_sleep.assert_not_called()
+
+
+class TestAnnotatedTagOps:
+    """Tests for annotated tag API helpers on GhOps."""
+
+    def test_get_tag_ref_lightweight_and_annotated(self) -> None:
+        gh = GhOps(repo="org/repo")
+        gh._run = MagicMock(
+            return_value=json.dumps(
+                {"object": {"type": "tag", "sha": "tagobj123"}}
+            )
+        )
+
+        assert gh.get_tag_ref("repo-sync/watermark/private-to-public") == (
+            "tag",
+            "tagobj123",
+        )
+
+    def test_get_tag_object(self) -> None:
+        gh = GhOps(repo="org/repo")
+        gh._run = MagicMock(
+            return_value=json.dumps(
+                {
+                    "object": {"type": "commit", "sha": "commit123"},
+                    "message": "Advance watermark\n\nRepo-Sync-Origin: org/src@src456\n",
+                }
+            )
+        )
+
+        assert gh.get_tag_object("tagobj123") == (
+            "commit123",
+            "Advance watermark\n\nRepo-Sync-Origin: org/src@src456\n",
+        )
+
+    def test_update_annotated_tag_patches_existing_ref(self) -> None:
+        gh = GhOps(repo="org/repo")
+        gh._run = MagicMock(side_effect=["newtagsha", ""])
+
+        gh.update_annotated_tag(
+            "repo-sync/watermark/private-to-public",
+            "anchorcommit123",
+            "Repo-Sync-Origin: org/src@src999\n",
+        )
+
+        assert gh._run.call_count == 2
+        post_args = gh._run.call_args_list[0].args[0]
+        assert post_args[:4] == ["api", "-X", "POST", "repos/org/repo/git/tags"]
+        patch_args = gh._run.call_args_list[1].args[0]
+        assert patch_args[:4] == [
+            "api",
+            "-X",
+            "PATCH",
+            "repos/org/repo/git/refs/tags/repo-sync/watermark/private-to-public",
+        ]
+        assert "sha=newtagsha" in patch_args
+
+    def test_update_annotated_tag_creates_ref_when_patch_fails(self) -> None:
+        gh = GhOps(repo="org/repo")
+        gh._run = MagicMock(
+            side_effect=[
+                "newtagsha",
+                subprocess.CalledProcessError(1, ["gh", "api"]),
+                "",
+            ]
+        )
+
+        gh.update_annotated_tag(
+            "repo-sync/watermark/private-to-public",
+            "anchorcommit123",
+            "Repo-Sync-Origin: org/src@src999\n",
+        )
+
+        assert gh._run.call_count == 3
+        create_ref_args = gh._run.call_args_list[2].args[0]
+        assert create_ref_args[:4] == ["api", "-X", "POST", "repos/org/repo/git/refs"]
+        assert "ref=refs/tags/repo-sync/watermark/private-to-public" in create_ref_args
+        assert "sha=newtagsha" in create_ref_args

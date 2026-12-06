@@ -8,7 +8,10 @@ from repo_sync.stack.branches import IdempotencyResult
 from repo_sync.stack.gh_ops import GhOps, PullRequest
 from repo_sync.stack.git_ops import CommandResult, GitOps
 from repo_sync.stack.trailers import SyncOrigin
+from repo_sync.workflows.create_sync_prs import run_sync
 from repo_sync.workflows.sync import (
+    CommitEnumeration,
+    advance_watermark_for_skipped_commits,
     build_public_to_private_description,
     check_commit_idempotency,
     determine_direction,
@@ -237,14 +240,14 @@ class TestReadWatermarkFromPeer:
 
     def test_returns_none_when_tag_missing(self) -> None:
         gh = MagicMock(spec=GhOps)
-        gh.get_tag_sha.return_value = None
+        gh.get_tag_ref.return_value = None
 
         result = read_watermark_from_peer(gh, "private-to-public")
         assert result is None
 
     def test_returns_none_when_commit_message_missing(self) -> None:
         gh = MagicMock(spec=GhOps)
-        gh.get_tag_sha.return_value = "abc123"
+        gh.get_tag_ref.return_value = ("commit", "abc123")
         gh.get_commit_message.return_value = None
 
         result = read_watermark_from_peer(gh, "private-to-public")
@@ -252,15 +255,15 @@ class TestReadWatermarkFromPeer:
 
     def test_returns_none_when_no_trailer_in_message(self) -> None:
         gh = MagicMock(spec=GhOps)
-        gh.get_tag_sha.return_value = "abc123"
+        gh.get_tag_ref.return_value = ("commit", "abc123")
         gh.get_commit_message.return_value = "Just a regular commit message."
 
         result = read_watermark_from_peer(gh, "private-to-public")
         assert result is None
 
-    def test_parses_trailer_correctly(self) -> None:
+    def test_parses_trailer_correctly_from_lightweight_tag(self) -> None:
         gh = MagicMock(spec=GhOps)
-        gh.get_tag_sha.return_value = "watermark_sha"
+        gh.get_tag_ref.return_value = ("commit", "watermark_sha")
         gh.get_commit_message.return_value = (
             "repo-sync: sync from private\n\n"
             "Repo-Sync-Origin: warpdotdev/warp-internal@deadbeef1234"
@@ -271,14 +274,250 @@ class TestReadWatermarkFromPeer:
         assert result.repo == "warpdotdev/warp-internal"
         assert result.sha == "deadbeef1234"
 
+    def test_parses_trailer_correctly_from_annotated_tag(self) -> None:
+        gh = MagicMock(spec=GhOps)
+        gh.get_tag_ref.return_value = ("tag", "tag_obj_sha")
+        gh.get_tag_object.return_value = (
+            "anchor_commit_sha",
+            "Advance private-to-public watermark past skipped commits.\n\n"
+            "Repo-Sync-Origin: warpdotdev/warp-internal@cafebabe5678\n",
+        )
+
+        result = read_watermark_from_peer(gh, "private-to-public")
+        assert result is not None
+        assert result.repo == "warpdotdev/warp-internal"
+        assert result.sha == "cafebabe5678"
+        gh.get_commit_message.assert_not_called()
+
     def test_uses_correct_tag_name(self) -> None:
         gh = MagicMock(spec=GhOps)
-        gh.get_tag_sha.return_value = None
+        gh.get_tag_ref.return_value = None
 
         read_watermark_from_peer(gh, "public-to-private")
-        gh.get_tag_sha.assert_called_once_with(
+        gh.get_tag_ref.assert_called_once_with(
             "repo-sync/watermark/public-to-private"
         )
+
+
+class TestAdvanceWatermarkForSkippedCommits:
+    """Tests for advance_watermark_for_skipped_commits."""
+
+    def test_advances_from_lightweight_tag(self) -> None:
+        source_git = MagicMock(spec=GitOps)
+        source_git.is_ancestor.return_value = True
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.repo = "warpdotdev/warp"
+        peer_gh.get_tag_ref.return_value = ("commit", "peer_merge_sha")
+        peer_gh.get_commit_message.return_value = (
+            "sync\n\nRepo-Sync-Origin: warpdotdev/warp-internal@old_sha"
+        )
+
+        updated = advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_gh=peer_gh,
+            source_repo="warpdotdev/warp-internal",
+            direction="private-to-public",
+            new_source_sha="new_sha",
+            peer_default_branch="master",
+        )
+
+        assert updated is True
+        peer_gh.update_annotated_tag.assert_called_once()
+        tag_name, anchor_sha, message = peer_gh.update_annotated_tag.call_args.args
+        assert tag_name == "repo-sync/watermark/private-to-public"
+        assert anchor_sha == "peer_merge_sha"
+        assert "Repo-Sync-Origin: warpdotdev/warp-internal@new_sha" in message
+
+    def test_advances_from_existing_annotated_tag(self) -> None:
+        source_git = MagicMock(spec=GitOps)
+        source_git.is_ancestor.return_value = True
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.repo = "warpdotdev/warp"
+        peer_gh.get_tag_ref.return_value = ("tag", "old_tag_obj")
+        peer_gh.get_tag_object.return_value = (
+            "peer_merge_sha",
+            "Advance\n\nRepo-Sync-Origin: warpdotdev/warp-internal@old_sha\n",
+        )
+
+        updated = advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_gh=peer_gh,
+            source_repo="warpdotdev/warp-internal",
+            direction="private-to-public",
+            new_source_sha="newer_sha",
+            peer_default_branch="master",
+        )
+
+        assert updated is True
+        _, anchor_sha, message = peer_gh.update_annotated_tag.call_args.args
+        assert anchor_sha == "peer_merge_sha"
+        assert "Repo-Sync-Origin: warpdotdev/warp-internal@newer_sha" in message
+
+    def test_skips_when_already_at_target_sha(self) -> None:
+        source_git = MagicMock(spec=GitOps)
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.repo = "warpdotdev/warp"
+        peer_gh.get_tag_ref.return_value = ("tag", "tag_obj")
+        peer_gh.get_tag_object.return_value = (
+            "peer_merge_sha",
+            "Repo-Sync-Origin: warpdotdev/warp-internal@same_sha\n",
+        )
+
+        updated = advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_gh=peer_gh,
+            source_repo="warpdotdev/warp-internal",
+            direction="private-to-public",
+            new_source_sha="same_sha",
+            peer_default_branch="master",
+        )
+
+        assert updated is False
+        peer_gh.update_annotated_tag.assert_not_called()
+
+    def test_skips_when_watermark_already_ahead(self) -> None:
+        source_git = MagicMock(spec=GitOps)
+        source_git.is_ancestor.return_value = False
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.repo = "warpdotdev/warp"
+        peer_gh.get_tag_ref.return_value = ("commit", "newer_peer_merge")
+        peer_gh.get_commit_message.return_value = (
+            "Repo-Sync-Origin: warpdotdev/warp-internal@concurrent_sha"
+        )
+
+        updated = advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_gh=peer_gh,
+            source_repo="warpdotdev/warp-internal",
+            direction="private-to-public",
+            new_source_sha="older_skipped_sha",
+            peer_default_branch="master",
+        )
+
+        assert updated is False
+        peer_gh.update_annotated_tag.assert_not_called()
+
+
+class TestRunSyncWatermarkAdvancement:
+    """Tests for run_sync advancing the watermark past contiguous skipped commits."""
+
+    @patch("repo_sync.workflows.create_sync_prs.create_sync_prs")
+    @patch("repo_sync.workflows.create_sync_prs.advance_watermark_for_skipped_commits")
+    @patch("repo_sync.workflows.create_sync_prs.enumerate_commits_since_watermark")
+    @patch("repo_sync.workflows.create_sync_prs.read_watermark_from_peer")
+    @patch("repo_sync.workflows.create_sync_prs.GhOps")
+    @patch("repo_sync.workflows.create_sync_prs.GitOps")
+    def test_advances_watermark_when_all_commits_sync_originated(
+        self,
+        mock_git: MagicMock,
+        mock_gh: MagicMock,
+        mock_read_wm: MagicMock,
+        mock_enum: MagicMock,
+        mock_advance: MagicMock,
+        mock_create_prs: MagicMock,
+    ) -> None:
+        mock_read_wm.return_value = SyncOrigin(
+            repo="warpdotdev/warp-internal", sha="wm0"
+        )
+        mock_enum.return_value = CommitEnumeration(
+            all_commits=["c1", "c2", "c3"],
+            unsynced_commits=[],
+        )
+
+        run_sync(
+            source_repo_dir=".",
+            peer_repo_dir="peer",
+            source_repo="warpdotdev/warp-internal",
+            public_repo="warpdotdev/warp",
+            private_repo="warpdotdev/warp-internal",
+            source_default_branch="master",
+            peer_default_branch="master",
+        )
+
+        mock_advance.assert_called_once()
+        assert mock_advance.call_args.kwargs["new_source_sha"] == "c3"
+        mock_create_prs.assert_not_called()
+
+    @patch("repo_sync.workflows.create_sync_prs.find_existing_stack_top", return_value=None)
+    @patch("repo_sync.workflows.create_sync_prs.create_sync_prs")
+    @patch("repo_sync.workflows.create_sync_prs.advance_watermark_for_skipped_commits")
+    @patch("repo_sync.workflows.create_sync_prs.enumerate_commits_since_watermark")
+    @patch("repo_sync.workflows.create_sync_prs.read_watermark_from_peer")
+    @patch("repo_sync.workflows.create_sync_prs.GhOps")
+    @patch("repo_sync.workflows.create_sync_prs.GitOps")
+    def test_advances_past_leading_sync_originated_and_empty_diff_commits(
+        self,
+        mock_git: MagicMock,
+        mock_gh: MagicMock,
+        mock_read_wm: MagicMock,
+        mock_enum: MagicMock,
+        mock_advance: MagicMock,
+        mock_create_prs: MagicMock,
+        _mock_stack: MagicMock,
+    ) -> None:
+        mock_read_wm.return_value = SyncOrigin(
+            repo="warpdotdev/warp-internal", sha="wm0"
+        )
+        # c1: sync-originated, c2: internal-only (skipped by create_sync_prs),
+        # c3: creates PR, c4: sync-originated (cannot advance past c3).
+        mock_enum.return_value = CommitEnumeration(
+            all_commits=["c1", "c2", "c3", "c4"],
+            unsynced_commits=["c2", "c3"],
+        )
+        mock_create_prs.return_value = {"c3"}
+
+        run_sync(
+            source_repo_dir=".",
+            peer_repo_dir="peer",
+            source_repo="warpdotdev/warp-internal",
+            public_repo="warpdotdev/warp",
+            private_repo="warpdotdev/warp-internal",
+            source_default_branch="master",
+            peer_default_branch="master",
+        )
+
+        advanced_shas = [
+            c.kwargs["new_source_sha"] for c in mock_advance.call_args_list
+        ]
+        assert advanced_shas == ["c1", "c2"]
+
+    @patch("repo_sync.workflows.create_sync_prs.find_existing_stack_top", return_value=None)
+    @patch("repo_sync.workflows.create_sync_prs.create_sync_prs")
+    @patch("repo_sync.workflows.create_sync_prs.advance_watermark_for_skipped_commits")
+    @patch("repo_sync.workflows.create_sync_prs.enumerate_commits_since_watermark")
+    @patch("repo_sync.workflows.create_sync_prs.read_watermark_from_peer")
+    @patch("repo_sync.workflows.create_sync_prs.GhOps")
+    @patch("repo_sync.workflows.create_sync_prs.GitOps")
+    def test_does_not_advance_when_first_commit_is_actionable(
+        self,
+        mock_git: MagicMock,
+        mock_gh: MagicMock,
+        mock_read_wm: MagicMock,
+        mock_enum: MagicMock,
+        mock_advance: MagicMock,
+        mock_create_prs: MagicMock,
+        _mock_stack: MagicMock,
+    ) -> None:
+        mock_read_wm.return_value = SyncOrigin(
+            repo="warpdotdev/warp-internal", sha="wm0"
+        )
+        mock_enum.return_value = CommitEnumeration(
+            all_commits=["c1", "c2"],
+            unsynced_commits=["c1"],
+        )
+        mock_create_prs.return_value = {"c1"}
+
+        run_sync(
+            source_repo_dir=".",
+            peer_repo_dir="peer",
+            source_repo="warpdotdev/warp-internal",
+            public_repo="warpdotdev/warp",
+            private_repo="warpdotdev/warp-internal",
+            source_default_branch="master",
+            peer_default_branch="master",
+        )
+
+        mock_advance.assert_not_called()
 
 
 class TestGetCommitAuthor:

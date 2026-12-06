@@ -41,9 +41,10 @@ from repo_sync.workflows.conflict import (
 )
 from repo_sync.workflows.descriptions import parse_agent_output, private_to_public_fallback
 from repo_sync.workflows.sync import (
+    advance_watermark_for_skipped_commits,
     build_public_to_private_description,
     determine_sync_reviewer,
-    enumerate_unsynced_commits,
+    enumerate_commits_since_watermark,
     find_existing_stack_top,
     read_watermark_from_peer,
 )
@@ -879,7 +880,7 @@ def create_sync_prs(
     slack_webhook_url: str = "",
     fixup_script: str = "",
     escalate_to: str = "@oncall-client-primary",
-) -> None:
+) -> set[str]:
     """Create sync PRs for all unsynced commits.
 
     Implements the outer retry loop with progress-based termination and
@@ -888,6 +889,10 @@ def create_sync_prs(
     ``peer_default_branch`` is the default branch of the peer (target) repo;
     it is used as the PR base when there is no existing sync PR stack to
     extend.
+
+    Returns the set of source commit SHAs that still require action (either
+    an existing OPEN sync PR or a newly created sync PR). Commits not in
+    this set were skipped as empty/no-op or already merged.
     """
     last_failure_sha = ""
     pr_desc_cache = _PrDescriptionCache()
@@ -896,6 +901,7 @@ def create_sync_prs(
         stack_base_branch = stack_top or peer_default_branch
         transient_failure = False
         failure_sha = ""
+        actionable_shas: set[str] = set()
 
         for source_sha in unsynced_commits:
             if not source_sha:
@@ -909,6 +915,7 @@ def create_sync_prs(
                 if existing_state == "OPEN":
                     # PR is open — use its branch as the stack base.
                     stack_base_branch = sync_branch
+                    actionable_shas.add(source_sha)
                 # For MERGED PRs, skip but don't update stack_base_branch.
                 continue
 
@@ -945,6 +952,7 @@ def create_sync_prs(
 
                 if created:
                     stack_base_branch = sync_branch
+                    actionable_shas.add(source_sha)
 
             except TransientSyncError as e:
                 logger.warning("Transient failure: %s", e)
@@ -954,7 +962,7 @@ def create_sync_prs(
 
         # Outer retry loop: check if we should restart.
         if not transient_failure:
-            break  # All commits processed successfully.
+            return actionable_shas
 
         if failure_sha == last_failure_sha:
             raise PermanentSyncError(
@@ -966,6 +974,18 @@ def create_sync_prs(
         time.sleep(5)
         # Fetch latest state in the peer repo before retrying.
         peer_git.fetch("origin")
+
+
+def _last_contiguous_skipped_sha(
+    all_commits: list[str], actionable_shas: set[str]
+) -> str | None:
+    """Return the last commit in the leading prefix with no actionable commits."""
+    last_skipped: str | None = None
+    for sha in all_commits:
+        if sha in actionable_shas:
+            break
+        last_skipped = sha
+    return last_skipped
 
 
 def run_sync(
@@ -1021,10 +1041,30 @@ def run_sync(
     logger.info("Watermark: %s@%s", watermark.repo, watermark.sha)
 
     # Enumerate unsynced commits.
-    unsynced = enumerate_unsynced_commits(
+    enum_result = enumerate_commits_since_watermark(
         source_git, source_gh, direction, source_default_branch,
         SyncOrigin(repo=watermark.repo, sha=watermark.sha),
     )
+    if not enum_result.all_commits:
+        logger.info("No unsynced commits to process.")
+        return
+
+    # Advance the watermark across any leading commits already verified as
+    # sync-originated so future runs do not re-scan them.
+    leading_sync_originated = _last_contiguous_skipped_sha(
+        enum_result.all_commits, set(enum_result.unsynced_commits)
+    )
+    if leading_sync_originated is not None:
+        advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_gh=peer_gh,
+            source_repo=source_repo,
+            direction=direction,
+            new_source_sha=leading_sync_originated,
+            peer_default_branch=peer_default_branch,
+        )
+
+    unsynced = enum_result.unsynced_commits
     if not unsynced:
         logger.info("No unsynced commits to process.")
         return
@@ -1034,7 +1074,7 @@ def run_sync(
     stack_top = find_existing_stack_top(peer_gh, direction)
 
     # Create sync PRs.
-    create_sync_prs(
+    actionable_shas = create_sync_prs(
         source_git=source_git,
         peer_git=peer_git,
         peer_gh=peer_gh,
@@ -1050,3 +1090,18 @@ def run_sync(
         fixup_script=fixup_script,
         escalate_to=escalate_to,
     )
+
+    # Advance the watermark further if additional leading commits were skipped
+    # during PR creation (e.g. internal-only empty diffs or already-merged PRs).
+    last_skipped = _last_contiguous_skipped_sha(
+        enum_result.all_commits, actionable_shas
+    )
+    if last_skipped is not None and last_skipped != leading_sync_originated:
+        advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_gh=peer_gh,
+            source_repo=source_repo,
+            direction=direction,
+            new_source_sha=last_skipped,
+            peer_default_branch=peer_default_branch,
+        )
