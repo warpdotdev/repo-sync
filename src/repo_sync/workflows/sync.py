@@ -93,40 +93,99 @@ def read_watermark_from_peer(
 
 def advance_watermark_for_skipped_commits(
     source_git: GitOps,
+    peer_git: GitOps,
     peer_gh: GhOps,
     source_repo: str,
     direction: str,
     new_source_sha: str,
-    peer_default_branch: str,
+    remote: str = "origin",
+    max_contention_attempts: int = 3,
 ) -> bool:
     """Advance the peer watermark tag past skipped commits as an annotated tag.
 
-    Re-reads the current watermark right before updating and verifies that the
-    current watermark's source SHA is a strict ancestor of ``new_source_sha``
-    so concurrent ``restack`` updates can never be moved backwards.
+    Reads the current watermark tag ref and origin, verifies that the current
+    watermark is a strict ancestor of ``new_source_sha``, and atomically pushes
+    the updated annotated tag using ``--force-with-lease`` against the observed
+    ref object SHA.  If another writer (such as ``restack``) updates the tag
+    in the meantime, the push is rejected and this function re-reads and
+    re-validates before retrying.
 
-    Returns True if the watermark was updated, False if skipped (already at or
-    ahead of ``new_source_sha``, or unable to determine an anchor commit).
+    Fails closed (returns False without writing) if the current watermark tag
+    is missing, cannot be read, or has an unreadable/invalid origin trailer.
     """
     tag_name = watermark_tag_name(direction)
-    tag_ref = peer_gh.get_tag_ref(tag_name)
 
-    current_origin: SyncOrigin | None = None
-    anchor_commit_sha: str | None = None
-    if tag_ref is not None:
-        obj_type, obj_sha = tag_ref
-        if obj_type == "tag":
-            tag_obj = peer_gh.get_tag_object(obj_sha)
-            if tag_obj is not None:
-                anchor_commit_sha, message = tag_obj
-                current_origin = parse_origin(message)
-        else:
-            anchor_commit_sha = obj_sha
-            commit_msg = peer_gh.get_commit_message(obj_sha)
-            if commit_msg:
-                current_origin = parse_origin(commit_msg)
+    for attempt in range(1, max_contention_attempts + 1):
+        try:
+            tag_ref = peer_gh.get_tag_ref(tag_name, raise_on_error=True)
+        except subprocess.CalledProcessError as exc:
+            logger.warning(
+                "Failed to read watermark tag '%s' in %s; aborting watermark "
+                "advancement to avoid overwriting an unverified watermark: %s",
+                tag_name,
+                peer_gh.repo,
+                exc,
+            )
+            return False
 
-    if current_origin is not None:
+        if tag_ref is None:
+            logger.warning(
+                "Watermark tag '%s' does not exist in %s; aborting watermark "
+                "advancement.",
+                tag_name,
+                peer_gh.repo,
+            )
+            return False
+
+        obj_type, observed_ref_sha = tag_ref
+        try:
+            if obj_type == "tag":
+                tag_obj = peer_gh.get_tag_object(
+                    observed_ref_sha, raise_on_error=True
+                )
+                if tag_obj is None:
+                    logger.warning(
+                        "Watermark tag object %s in %s returned empty data; "
+                        "aborting watermark advancement.",
+                        observed_ref_sha[:12],
+                        peer_gh.repo,
+                    )
+                    return False
+                anchor_commit_sha, existing_message = tag_obj
+            else:
+                anchor_commit_sha = observed_ref_sha
+                existing_message = peer_gh.get_commit_message(
+                    observed_ref_sha, raise_on_error=True
+                )
+                if not existing_message:
+                    logger.warning(
+                        "Watermark commit %s in %s has no readable message; "
+                        "aborting watermark advancement.",
+                        observed_ref_sha[:12],
+                        peer_gh.repo,
+                    )
+                    return False
+        except subprocess.CalledProcessError as exc:
+            logger.warning(
+                "Failed to read watermark object %s in %s; aborting watermark "
+                "advancement: %s",
+                observed_ref_sha[:12],
+                peer_gh.repo,
+                exc,
+            )
+            return False
+
+        current_origin = parse_origin(existing_message)
+        if current_origin is None:
+            logger.warning(
+                "Watermark tag '%s' (%s) in %s has no valid Repo-Sync-Origin "
+                "trailer; aborting watermark advancement.",
+                tag_name,
+                observed_ref_sha[:12],
+                peer_gh.repo,
+            )
+            return False
+
         if current_origin.sha == new_source_sha:
             return False
         if not source_git.is_ancestor(current_origin.sha, new_source_sha):
@@ -138,31 +197,68 @@ def advance_watermark_for_skipped_commits(
             )
             return False
 
-    if anchor_commit_sha is None:
-        anchor_commit_sha = peer_gh.get_branch_ref_sha(peer_default_branch)
-    if anchor_commit_sha is None:
+        if not peer_git.branch_exists(anchor_commit_sha):
+            try:
+                peer_git.fetch(remote, anchor_commit_sha)
+            except subprocess.CalledProcessError as exc:
+                logger.warning(
+                    "Could not fetch anchor commit %s in %s; aborting "
+                    "watermark advancement: %s",
+                    anchor_commit_sha[:12],
+                    peer_gh.repo,
+                    exc,
+                )
+                return False
+
+        trailer = format_origin_trailer(source_repo, new_source_sha)
+        message = (
+            f"Advance {direction} watermark past skipped commits.\n\n"
+            f"{trailer}\n"
+        )
+        peer_git.annotated_tag(tag_name, anchor_commit_sha, message, force=True)
+
+        push_result = peer_git.push_tag_with_lease(
+            remote, tag_name, observed_ref_sha
+        )
+        if push_result.success:
+            logger.info(
+                "Advanced watermark tag '%s' in %s to %s@%s.",
+                tag_name,
+                peer_gh.repo,
+                source_repo,
+                new_source_sha[:12],
+            )
+            return True
+
+        stderr_lower = push_result.stderr.lower()
+        if "stale info" in stderr_lower or "rejected" in stderr_lower:
+            logger.warning(
+                "Watermark tag '%s' in %s changed concurrently (attempt %d/%d); "
+                "re-reading and re-validating: %s",
+                tag_name,
+                peer_gh.repo,
+                attempt,
+                max_contention_attempts,
+                push_result.stderr,
+            )
+            continue
+
         logger.warning(
-            "Could not resolve anchor commit in %s for watermark tag '%s'; "
-            "skipping watermark advancement.",
-            peer_gh.repo,
+            "Failed to push watermark tag '%s' to %s: %s",
             tag_name,
+            peer_gh.repo,
+            push_result.stderr,
         )
         return False
 
-    trailer = format_origin_trailer(source_repo, new_source_sha)
-    message = (
-        f"Advance {direction} watermark past skipped commits.\n\n"
-        f"{trailer}\n"
-    )
-    logger.info(
-        "Advancing watermark tag '%s' in %s to %s@%s.",
+    logger.warning(
+        "Aborting watermark advancement for '%s' in %s after %d concurrent "
+        "update attempts.",
         tag_name,
         peer_gh.repo,
-        source_repo,
-        new_source_sha[:12],
+        max_contention_attempts,
     )
-    peer_gh.update_annotated_tag(tag_name, anchor_commit_sha, message)
-    return True
+    return False
 
 
 def enumerate_commits_since_watermark(

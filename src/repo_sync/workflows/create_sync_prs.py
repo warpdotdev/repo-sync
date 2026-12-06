@@ -915,8 +915,10 @@ def create_sync_prs(
                 if existing_state == "OPEN":
                     # PR is open — use its branch as the stack base.
                     stack_base_branch = sync_branch
-                    actionable_shas.add(source_sha)
-                # For MERGED PRs, skip but don't update stack_base_branch.
+                # Stop watermark advancement at both OPEN and MERGED PRs:
+                # OPEN PRs have not merged yet, and MERGED PRs still ahead of
+                # the watermark have their watermark update owned by restack.
+                actionable_shas.add(source_sha)
                 continue
 
             # No PR found — proceed with the full sync flow.
@@ -1057,11 +1059,11 @@ def run_sync(
     if leading_sync_originated is not None:
         advance_watermark_for_skipped_commits(
             source_git=source_git,
+            peer_git=peer_git,
             peer_gh=peer_gh,
             source_repo=source_repo,
             direction=direction,
             new_source_sha=leading_sync_originated,
-            peer_default_branch=peer_default_branch,
         )
 
     unsynced = enum_result.unsynced_commits
@@ -1099,9 +1101,9 @@ def run_sync(
     if last_skipped is not None and last_skipped != leading_sync_originated:
         advance_watermark_for_skipped_commits(
             source_git=source_git,
+            peer_git=peer_git,
             peer_gh=peer_gh,
             source_repo=source_repo,
             direction=direction,
             new_source_sha=last_skipped,
-            peer_default_branch=peer_default_branch,
         )

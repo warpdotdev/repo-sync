@@ -9,7 +9,6 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from urllib.parse import quote
 
 from repo_sync.stack.constants import SYNC_BRANCH_PREFIX
@@ -46,6 +45,12 @@ def _is_transient_gh_error(stderr: str, stdout: str) -> bool:
     """Return True if gh CLI output indicates a transient API or network error."""
     combined = f"{stderr}\n{stdout}".lower()
     return any(pattern in combined for pattern in _TRANSIENT_ERROR_PATTERNS)
+
+
+def _is_not_found_gh_error(stderr: str, stdout: str) -> bool:
+    """Return True if gh CLI output indicates a 404 Not Found response."""
+    combined = f"{stderr}\n{stdout}".lower()
+    return "http 404" in combined or "404 not found" in combined or '"status": "404"' in combined
 
 
 @dataclass
@@ -463,11 +468,14 @@ class GhOps:
         except subprocess.CalledProcessError:
             return False
 
-    def get_tag_ref(self, tag_name: str) -> tuple[str, str] | None:
+    def get_tag_ref(
+        self, tag_name: str, raise_on_error: bool = False
+    ) -> tuple[str, str] | None:
         """Get ``(object_type, object_sha)`` for a tag, or None if it doesn't exist.
 
         ``object_type`` is ``"commit"`` for lightweight tags and ``"tag"`` for
-        annotated tags.
+        annotated tags.  When ``raise_on_error=True``, non-404 API failures
+        propagate instead of returning ``None``.
         """
         try:
             output = self._run(
@@ -484,7 +492,11 @@ class GhOps:
             if obj_type and obj_sha:
                 return obj_type, obj_sha
             return None
-        except subprocess.CalledProcessError:
+        except subprocess.CalledProcessError as exc:
+            if _is_not_found_gh_error(exc.stderr or "", exc.stdout or ""):
+                return None
+            if raise_on_error:
+                raise
             return None
 
     def get_tag_sha(self, tag_name: str) -> str | None:
@@ -492,7 +504,9 @@ class GhOps:
         ref = self.get_tag_ref(tag_name)
         return ref[1] if ref else None
 
-    def get_tag_object(self, tag_sha: str) -> tuple[str, str] | None:
+    def get_tag_object(
+        self, tag_sha: str, raise_on_error: bool = False
+    ) -> tuple[str, str] | None:
         """Get ``(target_commit_sha, message)`` for an annotated tag object."""
         try:
             output = self._run(
@@ -509,71 +523,13 @@ class GhOps:
                 return target_sha, message
             return None
         except subprocess.CalledProcessError:
+            if raise_on_error:
+                raise
             return None
 
-    def update_annotated_tag(
-        self, tag_name: str, target_commit_sha: str, message: str
-    ) -> None:
-        """Create an annotated tag object and force-update the tag ref to it."""
-        payload = json.dumps(
-            {
-                "tag": tag_name,
-                "message": message,
-                "object": target_commit_sha,
-                "type": "commit",
-                "tagger": {
-                    "name": "warp-repo-sync[bot]",
-                    "email": "270220925+warp-repo-sync[bot]@users.noreply.github.com",
-                    "date": datetime.now(timezone.utc).strftime(
-                        "%Y-%m-%dT%H:%M:%SZ"
-                    ),
-                },
-            }
-        )
-        tag_sha = self._run(
-            [
-                "api",
-                "-X",
-                "POST",
-                f"repos/{self.repo}/git/tags",
-                "--input",
-                "-",
-                "--jq",
-                ".sha",
-            ],
-            retry=True,
-            input_text=payload,
-        )
-        try:
-            self._run(
-                [
-                    "api",
-                    "-X",
-                    "PATCH",
-                    f"repos/{self.repo}/git/refs/tags/{tag_name}",
-                    "-f",
-                    f"sha={tag_sha}",
-                    "-F",
-                    "force=true",
-                ],
-                retry=True,
-            )
-        except subprocess.CalledProcessError:
-            self._run(
-                [
-                    "api",
-                    "-X",
-                    "POST",
-                    f"repos/{self.repo}/git/refs",
-                    "-f",
-                    f"ref=refs/tags/{tag_name}",
-                    "-f",
-                    f"sha={tag_sha}",
-                ],
-                retry=True,
-            )
-
-    def get_commit_message(self, sha: str) -> str | None:
+    def get_commit_message(
+        self, sha: str, raise_on_error: bool = False
+    ) -> str | None:
         """Get a commit's message by SHA via the GitHub API."""
         try:
             output = self._run(
@@ -584,6 +540,8 @@ class GhOps:
             )
             return output if output else None
         except subprocess.CalledProcessError:
+            if raise_on_error:
+                raise
             return None
 
     def get_branch_ref_sha(self, branch: str) -> str | None:

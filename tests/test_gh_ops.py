@@ -184,7 +184,7 @@ class TestGhOpsRetry:
 
 
 class TestAnnotatedTagOps:
-    """Tests for annotated tag API helpers on GhOps."""
+    """Tests for tag ref/object API helpers on GhOps."""
 
     def test_get_tag_ref_lightweight_and_annotated(self) -> None:
         gh = GhOps(repo="org/repo")
@@ -198,6 +198,40 @@ class TestAnnotatedTagOps:
             "tag",
             "tagobj123",
         )
+
+    def test_get_tag_ref_returns_none_on_404_even_when_raise_on_error(self) -> None:
+        gh = GhOps(repo="org/repo")
+        gh._run = MagicMock(
+            side_effect=VerboseCalledProcessError(
+                1,
+                ["gh", "api"],
+                '{"message": "Not Found", "status": "404"}',
+                "gh: Not Found (HTTP 404)",
+            )
+        )
+
+        assert (
+            gh.get_tag_ref(
+                "repo-sync/watermark/private-to-public", raise_on_error=True
+            )
+            is None
+        )
+
+    def test_get_tag_ref_propagates_non_404_when_raise_on_error(self) -> None:
+        gh = GhOps(repo="org/repo")
+        gh._run = MagicMock(
+            side_effect=VerboseCalledProcessError(
+                1,
+                ["gh", "api"],
+                '{"message": "Server Error"}',
+                "gh: Server Error (HTTP 502)",
+            )
+        )
+
+        with pytest.raises(VerboseCalledProcessError):
+            gh.get_tag_ref(
+                "repo-sync/watermark/private-to-public", raise_on_error=True
+            )
 
     def test_get_tag_object(self) -> None:
         gh = GhOps(repo="org/repo")
@@ -215,46 +249,24 @@ class TestAnnotatedTagOps:
             "Advance watermark\n\nRepo-Sync-Origin: org/src@src456\n",
         )
 
-    def test_update_annotated_tag_patches_existing_ref(self) -> None:
-        gh = GhOps(repo="org/repo")
-        gh._run = MagicMock(side_effect=["newtagsha", ""])
-
-        gh.update_annotated_tag(
-            "repo-sync/watermark/private-to-public",
-            "anchorcommit123",
-            "Repo-Sync-Origin: org/src@src999\n",
-        )
-
-        assert gh._run.call_count == 2
-        post_args = gh._run.call_args_list[0].args[0]
-        assert post_args[:4] == ["api", "-X", "POST", "repos/org/repo/git/tags"]
-        patch_args = gh._run.call_args_list[1].args[0]
-        assert patch_args[:4] == [
-            "api",
-            "-X",
-            "PATCH",
-            "repos/org/repo/git/refs/tags/repo-sync/watermark/private-to-public",
-        ]
-        assert "sha=newtagsha" in patch_args
-
-    def test_update_annotated_tag_creates_ref_when_patch_fails(self) -> None:
+    def test_get_tag_object_propagates_error_when_raise_on_error(self) -> None:
         gh = GhOps(repo="org/repo")
         gh._run = MagicMock(
-            side_effect=[
-                "newtagsha",
-                subprocess.CalledProcessError(1, ["gh", "api"]),
-                "",
-            ]
+            side_effect=VerboseCalledProcessError(
+                1, ["gh", "api"], "", "gh: Server Error (HTTP 502)"
+            )
         )
 
-        gh.update_annotated_tag(
-            "repo-sync/watermark/private-to-public",
-            "anchorcommit123",
-            "Repo-Sync-Origin: org/src@src999\n",
+        with pytest.raises(VerboseCalledProcessError):
+            gh.get_tag_object("tagobj123", raise_on_error=True)
+
+    def test_get_commit_message_propagates_error_when_raise_on_error(self) -> None:
+        gh = GhOps(repo="org/repo")
+        gh._run = MagicMock(
+            side_effect=VerboseCalledProcessError(
+                1, ["gh", "api"], "", "gh: Server Error (HTTP 502)"
+            )
         )
 
-        assert gh._run.call_count == 3
-        create_ref_args = gh._run.call_args_list[2].args[0]
-        assert create_ref_args[:4] == ["api", "-X", "POST", "repos/org/repo/git/refs"]
-        assert "ref=refs/tags/repo-sync/watermark/private-to-public" in create_ref_args
-        assert "sha=newtagsha" in create_ref_args
+        with pytest.raises(VerboseCalledProcessError):
+            gh.get_commit_message("commit123", raise_on_error=True)

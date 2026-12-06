@@ -146,6 +146,29 @@ class GitOps:
             args.insert(1, "-f")
         self._run(args)
 
+    def annotated_tag(
+        self, name: str, ref: str, message: str, force: bool = False
+    ) -> None:
+        """Create or update an annotated tag with the given message."""
+        args = ["tag", "-a", name, ref, "-m", message]
+        if force:
+            args.insert(1, "-f")
+        self._run(args)
+
+    def push_tag_with_lease(
+        self, remote: str, tag_name: str, expected_old_sha: str
+    ) -> CommandResult:
+        """Atomically update a remote tag only if it still points to ``expected_old_sha``."""
+        return self._run(
+            [
+                "push",
+                f"--force-with-lease=refs/tags/{tag_name}:{expected_old_sha}",
+                remote,
+                f"refs/tags/{tag_name}",
+            ],
+            check=False,
+        )
+
     def tag_target(self, tag_name: str) -> str | None:
         """Get the object SHA a tag points to, or None if the tag doesn't exist."""
         result = self._run(["rev-parse", f"refs/tags/{tag_name}"], check=False)

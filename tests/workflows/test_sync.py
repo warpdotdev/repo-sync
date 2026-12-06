@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import subprocess
 from unittest.mock import MagicMock, patch
 
 from repo_sync.stack.branches import IdempotencyResult
 from repo_sync.stack.gh_ops import GhOps, PullRequest
 from repo_sync.stack.git_ops import CommandResult, GitOps
-from repo_sync.stack.trailers import SyncOrigin
-from repo_sync.workflows.create_sync_prs import run_sync
+from repo_sync.stack.trailers import SyncOrigin, format_origin_trailer
+from repo_sync.stack.watermark import read_watermark
+from repo_sync.workflows.create_sync_prs import create_sync_prs, run_sync
+from tests.conftest import make_commit
 from repo_sync.workflows.sync import (
     CommitEnumeration,
     advance_watermark_for_skipped_commits,
@@ -305,6 +308,9 @@ class TestAdvanceWatermarkForSkippedCommits:
     def test_advances_from_lightweight_tag(self) -> None:
         source_git = MagicMock(spec=GitOps)
         source_git.is_ancestor.return_value = True
+        peer_git = MagicMock(spec=GitOps)
+        peer_git.branch_exists.return_value = True
+        peer_git.push_tag_with_lease.return_value = CommandResult(0, "", "")
         peer_gh = MagicMock(spec=GhOps)
         peer_gh.repo = "warpdotdev/warp"
         peer_gh.get_tag_ref.return_value = ("commit", "peer_merge_sha")
@@ -314,23 +320,29 @@ class TestAdvanceWatermarkForSkippedCommits:
 
         updated = advance_watermark_for_skipped_commits(
             source_git=source_git,
+            peer_git=peer_git,
             peer_gh=peer_gh,
             source_repo="warpdotdev/warp-internal",
             direction="private-to-public",
             new_source_sha="new_sha",
-            peer_default_branch="master",
         )
 
         assert updated is True
-        peer_gh.update_annotated_tag.assert_called_once()
-        tag_name, anchor_sha, message = peer_gh.update_annotated_tag.call_args.args
+        peer_git.annotated_tag.assert_called_once()
+        tag_name, anchor_sha, message = peer_git.annotated_tag.call_args.args
         assert tag_name == "repo-sync/watermark/private-to-public"
         assert anchor_sha == "peer_merge_sha"
         assert "Repo-Sync-Origin: warpdotdev/warp-internal@new_sha" in message
+        peer_git.push_tag_with_lease.assert_called_once_with(
+            "origin", "repo-sync/watermark/private-to-public", "peer_merge_sha"
+        )
 
     def test_advances_from_existing_annotated_tag(self) -> None:
         source_git = MagicMock(spec=GitOps)
         source_git.is_ancestor.return_value = True
+        peer_git = MagicMock(spec=GitOps)
+        peer_git.branch_exists.return_value = True
+        peer_git.push_tag_with_lease.return_value = CommandResult(0, "", "")
         peer_gh = MagicMock(spec=GhOps)
         peer_gh.repo = "warpdotdev/warp"
         peer_gh.get_tag_ref.return_value = ("tag", "old_tag_obj")
@@ -341,20 +353,24 @@ class TestAdvanceWatermarkForSkippedCommits:
 
         updated = advance_watermark_for_skipped_commits(
             source_git=source_git,
+            peer_git=peer_git,
             peer_gh=peer_gh,
             source_repo="warpdotdev/warp-internal",
             direction="private-to-public",
             new_source_sha="newer_sha",
-            peer_default_branch="master",
         )
 
         assert updated is True
-        _, anchor_sha, message = peer_gh.update_annotated_tag.call_args.args
+        _, anchor_sha, message = peer_git.annotated_tag.call_args.args
         assert anchor_sha == "peer_merge_sha"
         assert "Repo-Sync-Origin: warpdotdev/warp-internal@newer_sha" in message
+        peer_git.push_tag_with_lease.assert_called_once_with(
+            "origin", "repo-sync/watermark/private-to-public", "old_tag_obj"
+        )
 
     def test_skips_when_already_at_target_sha(self) -> None:
         source_git = MagicMock(spec=GitOps)
+        peer_git = MagicMock(spec=GitOps)
         peer_gh = MagicMock(spec=GhOps)
         peer_gh.repo = "warpdotdev/warp"
         peer_gh.get_tag_ref.return_value = ("tag", "tag_obj")
@@ -365,19 +381,21 @@ class TestAdvanceWatermarkForSkippedCommits:
 
         updated = advance_watermark_for_skipped_commits(
             source_git=source_git,
+            peer_git=peer_git,
             peer_gh=peer_gh,
             source_repo="warpdotdev/warp-internal",
             direction="private-to-public",
             new_source_sha="same_sha",
-            peer_default_branch="master",
         )
 
         assert updated is False
-        peer_gh.update_annotated_tag.assert_not_called()
+        peer_git.annotated_tag.assert_not_called()
+        peer_git.push_tag_with_lease.assert_not_called()
 
     def test_skips_when_watermark_already_ahead(self) -> None:
         source_git = MagicMock(spec=GitOps)
         source_git.is_ancestor.return_value = False
+        peer_git = MagicMock(spec=GitOps)
         peer_gh = MagicMock(spec=GhOps)
         peer_gh.repo = "warpdotdev/warp"
         peer_gh.get_tag_ref.return_value = ("commit", "newer_peer_merge")
@@ -387,15 +405,254 @@ class TestAdvanceWatermarkForSkippedCommits:
 
         updated = advance_watermark_for_skipped_commits(
             source_git=source_git,
+            peer_git=peer_git,
             peer_gh=peer_gh,
             source_repo="warpdotdev/warp-internal",
             direction="private-to-public",
             new_source_sha="older_skipped_sha",
-            peer_default_branch="master",
         )
 
         assert updated is False
-        peer_gh.update_annotated_tag.assert_not_called()
+        peer_git.annotated_tag.assert_not_called()
+        peer_git.push_tag_with_lease.assert_not_called()
+
+    def test_fails_closed_when_tag_ref_read_errors(self) -> None:
+        source_git = MagicMock(spec=GitOps)
+        peer_git = MagicMock(spec=GitOps)
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.repo = "warpdotdev/warp"
+        peer_gh.get_tag_ref.side_effect = subprocess.CalledProcessError(
+            1, ["gh", "api"]
+        )
+
+        updated = advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_git=peer_git,
+            peer_gh=peer_gh,
+            source_repo="warpdotdev/warp-internal",
+            direction="private-to-public",
+            new_source_sha="new_sha",
+        )
+
+        assert updated is False
+        peer_git.annotated_tag.assert_not_called()
+        peer_git.push_tag_with_lease.assert_not_called()
+
+    def test_fails_closed_when_tag_missing(self) -> None:
+        source_git = MagicMock(spec=GitOps)
+        peer_git = MagicMock(spec=GitOps)
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.repo = "warpdotdev/warp"
+        peer_gh.get_tag_ref.return_value = None
+
+        updated = advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_git=peer_git,
+            peer_gh=peer_gh,
+            source_repo="warpdotdev/warp-internal",
+            direction="private-to-public",
+            new_source_sha="new_sha",
+        )
+
+        assert updated is False
+        peer_git.annotated_tag.assert_not_called()
+        peer_git.push_tag_with_lease.assert_not_called()
+
+    def test_fails_closed_when_existing_tag_object_unreadable(self) -> None:
+        source_git = MagicMock(spec=GitOps)
+        peer_git = MagicMock(spec=GitOps)
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.repo = "warpdotdev/warp"
+        peer_gh.get_tag_ref.return_value = ("tag", "tag_obj_sha")
+        peer_gh.get_tag_object.side_effect = subprocess.CalledProcessError(
+            1, ["gh", "api"]
+        )
+
+        updated = advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_git=peer_git,
+            peer_gh=peer_gh,
+            source_repo="warpdotdev/warp-internal",
+            direction="private-to-public",
+            new_source_sha="new_sha",
+        )
+
+        assert updated is False
+        peer_git.annotated_tag.assert_not_called()
+        peer_git.push_tag_with_lease.assert_not_called()
+
+    def test_fails_closed_when_existing_tag_has_no_valid_origin(self) -> None:
+        source_git = MagicMock(spec=GitOps)
+        peer_git = MagicMock(spec=GitOps)
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.repo = "warpdotdev/warp"
+        peer_gh.get_tag_ref.return_value = ("commit", "peer_merge_sha")
+        peer_gh.get_commit_message.return_value = "commit without trailer"
+
+        updated = advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_git=peer_git,
+            peer_gh=peer_gh,
+            source_repo="warpdotdev/warp-internal",
+            direction="private-to-public",
+            new_source_sha="new_sha",
+        )
+
+        assert updated is False
+        peer_git.annotated_tag.assert_not_called()
+        peer_git.push_tag_with_lease.assert_not_called()
+
+    def test_rereads_and_aborts_when_intervening_restack_advances_watermark(
+        self,
+    ) -> None:
+        source_git = MagicMock(spec=GitOps)
+        # First check: old_sha is ancestor of skipped_sha.
+        # Second check after lease rejection: restack_sha is NOT ancestor of skipped_sha.
+        source_git.is_ancestor.side_effect = [True, False]
+        peer_git = MagicMock(spec=GitOps)
+        peer_git.branch_exists.return_value = True
+        peer_git.push_tag_with_lease.return_value = CommandResult(
+            1, "", "! [rejected] refs/tags/repo-sync/watermark/private-to-public (stale info)"
+        )
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.repo = "warpdotdev/warp"
+        peer_gh.get_tag_ref.side_effect = [
+            ("commit", "old_peer_merge"),
+            ("commit", "newer_restack_merge"),
+        ]
+        peer_gh.get_commit_message.side_effect = [
+            "Repo-Sync-Origin: warpdotdev/warp-internal@old_sha",
+            "Repo-Sync-Origin: warpdotdev/warp-internal@restack_sha",
+        ]
+
+        updated = advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_git=peer_git,
+            peer_gh=peer_gh,
+            source_repo="warpdotdev/warp-internal",
+            direction="private-to-public",
+            new_source_sha="skipped_sha",
+        )
+
+        assert updated is False
+        assert peer_git.push_tag_with_lease.call_count == 1
+        assert peer_gh.get_tag_ref.call_count == 2
+
+    def test_real_git_intervening_restack_write_is_not_overwritten(
+        self, tmp_git_repo_pair: tuple[GitOps, GitOps]
+    ) -> None:
+        """End-to-end git test: --force-with-lease blocks overwriting a concurrent restack update."""
+        peer_git, remote_git = tmp_git_repo_pair
+        tag_name = "repo-sync/watermark/private-to-public"
+
+        # Initial lightweight watermark on remote.
+        old_trailer = format_origin_trailer("warpdotdev/warp-internal", "old_src")
+        old_merge = make_commit(peer_git, "a.txt", "a", f"merge 1\n\n{old_trailer}")
+        peer_git.tag(tag_name, old_merge, force=True)
+        peer_git.push("origin", f"refs/tags/{tag_name}", force=True)
+
+        # Create a second merge commit representing an intervening restack update
+        # and push it to the remote branch so the object exists on the remote.
+        restack_trailer = format_origin_trailer("warpdotdev/warp-internal", "restack_src")
+        restack_merge = make_commit(
+            peer_git, "b.txt", "b", f"merge 2\n\n{restack_trailer}"
+        )
+        peer_git.push("origin", "HEAD")
+
+        source_git = MagicMock(spec=GitOps)
+        source_git.is_ancestor.side_effect = [True, False]
+
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.repo = "warpdotdev/warp"
+        call_index = {"n": 0}
+
+        def fake_get_tag_ref(_name: str, raise_on_error: bool = False) -> tuple[str, str]:
+            call_index["n"] += 1
+            if call_index["n"] == 1:
+                # Simulate restack updating the remote tag right after sync reads it.
+                remote_git._run(["update-ref", f"refs/tags/{tag_name}", restack_merge])
+                return ("commit", old_merge)
+            return ("commit", restack_merge)
+
+        peer_gh.get_tag_ref.side_effect = fake_get_tag_ref
+        peer_gh.get_commit_message.side_effect = lambda sha, raise_on_error=False: (
+            peer_git.commit_message(sha)
+        )
+
+        updated = advance_watermark_for_skipped_commits(
+            source_git=source_git,
+            peer_git=peer_git,
+            peer_gh=peer_gh,
+            source_repo="warpdotdev/warp-internal",
+            direction="private-to-public",
+            new_source_sha="skipped_src",
+        )
+
+        assert updated is False
+        # Remote watermark MUST still point to restack's newer commit!
+        assert remote_git.tag_target(tag_name) == restack_merge
+        remote_origin = read_watermark(remote_git, "private-to-public")
+        assert remote_origin is not None
+        assert remote_origin.sha == "restack_src"
+
+    def test_real_git_lease_advances_lightweight_and_annotated_tags(
+        self, tmp_git_repo_pair: tuple[GitOps, GitOps]
+    ) -> None:
+        """End-to-end git test: --force-with-lease advances lightweight->annotated and annotated->annotated."""
+        peer_git, remote_git = tmp_git_repo_pair
+        tag_name = "repo-sync/watermark/private-to-public"
+
+        old_trailer = format_origin_trailer("warpdotdev/warp-internal", "src1")
+        merge_sha = make_commit(peer_git, "a.txt", "a", f"merge 1\n\n{old_trailer}")
+        peer_git.tag(tag_name, merge_sha, force=True)
+        peer_git.push("origin", f"refs/tags/{tag_name}", force=True)
+
+        source_git = MagicMock(spec=GitOps)
+        source_git.is_ancestor.return_value = True
+
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.repo = "warpdotdev/warp"
+
+        # 1. Lightweight -> annotated.
+        peer_gh.get_tag_ref.return_value = ("commit", merge_sha)
+        peer_gh.get_commit_message.return_value = peer_git.commit_message(merge_sha)
+        assert (
+            advance_watermark_for_skipped_commits(
+                source_git=source_git,
+                peer_git=peer_git,
+                peer_gh=peer_gh,
+                source_repo="warpdotdev/warp-internal",
+                direction="private-to-public",
+                new_source_sha="src2",
+            )
+            is True
+        )
+        first_tag_obj = remote_git.tag_target(tag_name)
+        assert first_tag_obj is not None
+        assert read_watermark(remote_git, "private-to-public") == SyncOrigin(
+            repo="warpdotdev/warp-internal", sha="src2"
+        )
+
+        # 2. Annotated -> annotated.
+        peer_gh.get_tag_ref.return_value = ("tag", first_tag_obj)
+        peer_gh.get_tag_object.return_value = (
+            merge_sha,
+            remote_git.tag_message(tag_name) or "",
+        )
+        assert (
+            advance_watermark_for_skipped_commits(
+                source_git=source_git,
+                peer_git=peer_git,
+                peer_gh=peer_gh,
+                source_repo="warpdotdev/warp-internal",
+                direction="private-to-public",
+                new_source_sha="src3",
+            )
+            is True
+        )
+        assert read_watermark(remote_git, "private-to-public") == SyncOrigin(
+            repo="warpdotdev/warp-internal", sha="src3"
+        )
 
 
 class TestRunSyncWatermarkAdvancement:
@@ -518,6 +775,30 @@ class TestRunSyncWatermarkAdvancement:
         )
 
         mock_advance.assert_not_called()
+
+    def test_create_sync_prs_marks_merged_pr_as_actionable_to_avoid_restack_race(
+        self,
+    ) -> None:
+        source_git = MagicMock(spec=GitOps)
+        peer_git = MagicMock(spec=GitOps)
+        peer_gh = MagicMock(spec=GhOps)
+        peer_gh.get_pr_state_for_branch.return_value = "MERGED"
+
+        actionable = create_sync_prs(
+            source_git=source_git,
+            peer_git=peer_git,
+            peer_gh=peer_gh,
+            unsynced_commits=["merged_sha_12345"],
+            source_repo="warpdotdev/warp-internal",
+            peer_repo="warpdotdev/warp",
+            direction="private-to-public",
+            branch_prefix="repo-sync/private-to-public",
+            source_is_private=True,
+            peer_default_branch="master",
+            stack_top=None,
+        )
+
+        assert "merged_sha_12345" in actionable
 
 
 class TestGetCommitAuthor:
