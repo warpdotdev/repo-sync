@@ -34,12 +34,16 @@ def read_watermark(git: GitOps, direction: str) -> SyncOrigin | None:
     if tag_sha is None:
         return None
 
-    # Read the commit message of the tagged commit.
-    message = git.commit_message(tag_sha)
+    # Annotated watermark tags store Repo-Sync-Origin in the tag message
+    # (used when advancing the watermark past skipped commits with no peer
+    # merge commit). Lightweight tags store it in the tagged commit's message.
+    message = git.tag_message(tag_name)
+    if message is None:
+        message = git.commit_message(tag_sha)
     origin = parse_origin(message)
     if origin is None:
         raise ValueError(
-            f"Watermark tag '{tag_name}' points to commit {tag_sha[:12]}, "
+            f"Watermark tag '{tag_name}' points to {tag_sha[:12]}, "
             f"but its message has no Repo-Sync-Origin trailer."
         )
     return origin

@@ -146,12 +146,56 @@ class GitOps:
             args.insert(1, "-f")
         self._run(args)
 
+    def annotated_tag(
+        self, name: str, ref: str, message: str, force: bool = False
+    ) -> None:
+        """Create or update an annotated tag with the given message."""
+        args = ["tag", "-a", name, ref, "-m", message]
+        if force:
+            args.insert(1, "-f")
+        self._run(args)
+
+    def push_tag_with_lease(
+        self, remote: str, tag_name: str, expected_old_sha: str
+    ) -> CommandResult:
+        """Atomically update a remote tag only if it still points to ``expected_old_sha``."""
+        return self._run(
+            [
+                "push",
+                f"--force-with-lease=refs/tags/{tag_name}:{expected_old_sha}",
+                remote,
+                f"refs/tags/{tag_name}",
+            ],
+            check=False,
+        )
+
     def tag_target(self, tag_name: str) -> str | None:
-        """Get the commit SHA a tag points to, or None if the tag doesn't exist."""
+        """Get the object SHA a tag points to, or None if the tag doesn't exist."""
         result = self._run(["rev-parse", f"refs/tags/{tag_name}"], check=False)
         if result.success:
             return result.stdout
         return None
+
+    def tag_message(self, tag_name: str) -> str | None:
+        """Get the annotation message of an annotated tag, or None if lightweight/missing."""
+        obj_type = self._run(
+            ["cat-file", "-t", f"refs/tags/{tag_name}"], check=False
+        )
+        if not obj_type.success or obj_type.stdout != "tag":
+            return None
+        result = self._run(
+            ["tag", "-l", "--format=%(contents)", tag_name], check=False
+        )
+        if result.success:
+            return result.stdout
+        return None
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        """Return True if ``ancestor`` is an ancestor of ``descendant``."""
+        result = self._run(
+            ["merge-base", "--is-ancestor", ancestor, descendant], check=False
+        )
+        return result.success
 
     def fetch(self, remote: str, refspec: str = "") -> None:
         """Fetch from a remote."""

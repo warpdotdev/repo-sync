@@ -112,6 +112,35 @@ class TestReadWatermark:
         assert result is not None
         assert result.sha == "deadbeef"
 
+    def test_read_watermark_from_annotated_tag(
+        self, tmp_git_repo: GitOps
+    ) -> None:
+        """Annotated watermark tags recover the source SHA from the tag message."""
+        old_trailer = format_origin_trailer("warpdotdev/warp-internal", "oldsha111")
+        merge_sha = make_commit(
+            tmp_git_repo,
+            "synced.txt",
+            "synced content",
+            f"repo-sync: sync\n\n{old_trailer}",
+        )
+        new_trailer = format_origin_trailer("warpdotdev/warp-internal", "newsha222")
+        tmp_git_repo._run(
+            [
+                "tag",
+                "-a",
+                "-f",
+                "repo-sync/watermark/private-to-public",
+                merge_sha,
+                "-m",
+                f"Advance watermark past skipped commits.\n\n{new_trailer}",
+            ]
+        )
+
+        result = read_watermark(tmp_git_repo, "private-to-public")
+        assert result is not None
+        assert result.repo == "warpdotdev/warp-internal"
+        assert result.sha == "newsha222"
+
 
 class TestUpdateWatermark:
     """Tests for updating the watermark tag."""
